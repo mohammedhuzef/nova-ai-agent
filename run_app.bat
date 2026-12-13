@@ -1,4 +1,5 @@
 @echo off
-echo Starting RELAY Autonomous Broadcast Pipeline...
-"C:\Users\MOHAMMED HUZEF I\AppData\Local\Python\pythoncore-3.14-64\python.exe" -m streamlit run app.py
-pause
+cd /d "%~dp0"
+echo Starting Nova Autonomous Broadcast Pipeline...
+python -m streamlit run app.py
+if errorlevel 1 pause
