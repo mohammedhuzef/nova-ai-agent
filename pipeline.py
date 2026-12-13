@@ -1,10 +1,11 @@
 """
 Nova AI Video Agent - Pipeline (Step 1-4)
 -----------------------------------------
-1. Fetches most-viewed YouTube Shorts from recent days via YouTube Data API v3
-2. Analyzes each video with Google Gemini to extract scene descriptions + image/video prompts
-3. Generates an original cartoon-style image via Pollinations AI (Flux)
-4. Animates the image into a 5-second Ken Burns zoom video via MoviePy + PIL
+1. Fetches most-viewed YouTube Shorts via YouTube Data API v3
+2. Analyzes each video with Google Gemini (gemini-3.5-flash-lite) to produce
+   a broadcast script, scene breakdown, and original image/video prompts
+3. Generates an original flat-cartoon illustration (Pollinations AI + safe fallback)
+4. Renders a 5-second Ken Burns zoom MP4 clip locally via MoviePy + PIL
 """
 
 import io
@@ -12,6 +13,7 @@ import json
 import os
 import re
 import sys
+import textwrap
 import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -22,7 +24,7 @@ import requests
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 try:
     from moviepy import VideoClip  # moviepy 2.x
@@ -35,9 +37,11 @@ if hasattr(sys.stdout, "reconfigure"):
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
-DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash")
-FALLBACK_GEMINI_MODELS = ["gemini-2.5-flash", "gemini-2.5-pro"]
+DEFAULT_GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_GEMINI_MODELS = ["gemini-3.5-flash", "gemini-2.5-pro"]
+POLLINATIONS_COOLDOWN_SECONDS = 46
 _client = None
+_last_pollinations_ts = 0.0
 
 
 def get_api_status():
@@ -99,7 +103,7 @@ def _extract_json_object(raw_text):
 def get_trending_shorts(max_results=5, days=30):
     """
     Fetches most-viewed YouTube Shorts from the past `days` days.
-    Returns a list of dicts containing `title`, `url`, and optional metadata.
+    Returns a list of dicts containing `title`, `url`, `channel`, and `description`.
     """
     try:
         api_key = _get_youtube_api_key()
@@ -148,8 +152,14 @@ def get_trending_shorts(max_results=5, days=30):
                 snippet = item.get("snippet", {})
                 title = snippet.get("title", "Untitled Short")
                 channel = snippet.get("channelTitle", "")
+                description = snippet.get("description", "")
                 yt_url = f"https://youtube.com/watch?v={video_id}"
-                videos.append({"title": title, "url": yt_url, "channel": channel})
+                videos.append({
+                    "title": title,
+                    "url": yt_url,
+                    "channel": channel,
+                    "description": description,
+                })
                 if len(videos) >= max_results:
                     break
 
@@ -169,10 +179,11 @@ def get_trending_shorts(max_results=5, days=30):
     return []
 
 
-def analyze_video(youtube_url):
+def analyze_video(youtube_url, fallback_title="", fallback_description=""):
     """
-    Sends a YouTube URL to Gemini and returns structured scene descriptions
-    and original image/video generation prompts.
+    Sends a YouTube URL to Gemini and returns structured broadcast script,
+    scene descriptions, and original image/video generation prompts.
+    Falls back to text-based inspiration from title/description if video URI fails.
     """
     try:
         client = _get_gemini_client()
@@ -183,6 +194,7 @@ def analyze_video(youtube_url):
     prompt = """
     Watch this video and reply ONLY in valid JSON (no markdown fences, no extra prose):
     {
+      "script": "A punchy 2-3 sentence original voiceover script (15-25 words) for a 5-second animated short inspired by this video's hook.",
       "scenes": [
         {"description": "what happens in this scene", "mood": "mood/tone"}
       ],
@@ -197,7 +209,7 @@ def analyze_video(youtube_url):
 
     response_text = None
     for model_name in models_to_try:
-        for attempt in range(3):
+        for attempt in range(2):
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -214,16 +226,35 @@ def analyze_video(youtube_url):
             except Exception as e:
                 error_str = str(e)
                 if "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
-                    print(f"Gemini rate limit ({model_name}). Waiting 35s before retry {attempt + 1}/3...")
-                    time.sleep(35)
+                    print(f"Gemini rate limit ({model_name}). Waiting 15s before retry...")
+                    time.sleep(15)
                 elif "404" in error_str or "NOT_FOUND" in error_str:
-                    print(f"Model {model_name} unavailable, trying fallback model...")
+                    print(f"Model {model_name} unavailable, trying next model...")
                     break
                 else:
-                    print(f"Gemini API Exception ({model_name}): {e}")
+                    print(f"Gemini video call warning ({model_name}): {e}")
                     break
         if response_text:
             break
+
+    # Fallback: generate script + prompts from video title/description if video URI failed
+    if not response_text and fallback_title:
+        text_prompt = (
+            f"A trending YouTube Short is titled: '{fallback_title}'. "
+            f"Description: '{fallback_description[:300]}'.\n"
+            + prompt
+        )
+        for model_name in models_to_try:
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=text_prompt,
+                )
+                response_text = getattr(response, "text", None)
+                if response_text:
+                    break
+            except Exception as e:
+                print(f"Gemini text fallback warning ({model_name}): {e}")
 
     if not response_text:
         print("Gemini returned no usable response.")
@@ -235,14 +266,18 @@ def analyze_video(youtube_url):
         print(response_text[:400])
         return None
 
-    # Normalize required fields so downstream steps never hit KeyError
     scenes = parsed.get("scenes")
     if not isinstance(scenes, list):
         scenes = []
 
+    script = parsed.get("script")
+    if not isinstance(script, str) or not script.strip():
+        descs = [s.get("description", "") for s in scenes if isinstance(s, dict) and s.get("description")]
+        script = " ".join(descs[:2]).strip() or f"Watch this quick animated take inspired by {fallback_title or 'trending Shorts'}!"
+
     image_prompt = parsed.get("image_prompt")
     if not isinstance(image_prompt, str) or not image_prompt.strip():
-        first_desc = scenes[0].get("description", "") if scenes and isinstance(scenes[0], dict) else ""
+        first_desc = scenes[0].get("description", "") if scenes and isinstance(scenes[0], dict) else fallback_title
         image_prompt = f"flat cartoon illustration style scene: {first_desc}".strip()
 
     video_prompt = parsed.get("video_prompt")
@@ -250,54 +285,98 @@ def analyze_video(youtube_url):
         video_prompt = "Gentle camera zoom and subtle animated motion over 5 seconds."
 
     return {
+        "script": script.strip(),
         "scenes": scenes,
         "image_prompt": image_prompt.strip(),
         "video_prompt": video_prompt.strip(),
     }
 
 
-def generate_image(prompt, filename="generated_image.png"):
+def _render_fallback_storyboard(prompt, filename):
     """
-    Generates an original cartoon illustration via Pollinations AI (Flux)
+    Deterministic local cartoon storyboard card if external image APIs are unavailable.
+    Ensures the pipeline always produces a valid PNG for video rendering.
+    """
+    width, height = 1024, 1024
+    img = Image.new("RGB", (width, height), (234, 239, 246))
+    draw = ImageDraw.Draw(img)
+
+    # Soft studio card background with warm amber accent banner
+    draw.rounded_rectangle([56, 56, width - 56, height - 56], radius=40, fill=(246, 249, 253), outline=(203, 213, 225), width=4)
+    draw.rounded_rectangle([96, 96, width - 96, 220], radius=24, fill=(245, 158, 11))
+    draw.ellipse([width - 260, height - 260, width - 96, height - 96], fill=(219, 234, 254))
+    draw.ellipse([110, height - 300, 310, height - 100], fill=(254, 243, 199))
+
+    font_title = ImageFont.load_default(size=42) if hasattr(ImageFont, "load_default") else ImageFont.load_default()
+    font_body = ImageFont.load_default(size=30) if hasattr(ImageFont, "load_default") else ImageFont.load_default()
+
+    draw.text((132, 134), "NOVA STORYBOARD FRAME", fill=(255, 255, 255), font=font_title)
+    wrapped = textwrap.wrap(prompt[:240], width=36)
+    y = 300
+    for line in wrapped[:8]:
+        draw.text((120, y), line, fill=(15, 23, 42), font=font_body)
+        y += 52
+
+    img.save(filename, format="PNG")
+    return filename
+
+
+def generate_image(prompt, filename="generated_image.png", status_callback=None):
+    """
+    Generates an original cartoon illustration via Pollinations AI (free tier: 1 image / 45s per IP)
     and verifies the returned bytes decode as a valid image.
+    Falls back to a local storyboard frame only if all network attempts fail.
     """
+    global _last_pollinations_ts
+
+    def notify(msg):
+        print(msg)
+        if status_callback:
+            status_callback(msg)
+
+    short_prompt = prompt[:260].strip()
     styled_prompt = (
-        f"{prompt}, in the style of a flat vector cartoon illustration, "
-        f"bold outlines, bright flat colors, Pixar-style character design, "
-        f"digital illustration, not photorealistic, family-friendly animation art"
+        f"{short_prompt}, flat vector cartoon illustration style, "
+        f"bold outlines, vibrant colors, animation art, not photorealistic"
     )
+    encoded_prompt = urllib.parse.quote(styled_prompt, safe="")
+    url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=768&height=768"
 
-    encoded_prompt = urllib.parse.quote(styled_prompt)
-    url = (
-        f"https://image.pollinations.ai/prompt/{encoded_prompt}"
-        f"?width=1024&height=1024&nologo=true&enhance=true&model=flux"
-    )
+    for attempt in range(1, 4):
+        elapsed = time.time() - _last_pollinations_ts
+        if _last_pollinations_ts > 0 and elapsed < POLLINATIONS_COOLDOWN_SECONDS:
+            wait_s = int(POLLINATIONS_COOLDOWN_SECONDS - elapsed) + 1
+            notify(f"Waiting {wait_s}s for free image API cooldown...")
+            time.sleep(wait_s)
 
-    for attempt in range(3):
         try:
+            _last_pollinations_ts = time.time()
             response = requests.get(url, timeout=60)
+            if response.status_code == 402:
+                notify(f"Attempt {attempt}: Image API free-tier cooldown hit (402). Waiting {POLLINATIONS_COOLDOWN_SECONDS}s...")
+                time.sleep(POLLINATIONS_COOLDOWN_SECONDS)
+                continue
             if response.status_code != 200:
-                print(f"Attempt {attempt + 1}: Image generation returned HTTP {response.status_code}")
-                time.sleep(3)
+                notify(f"Attempt {attempt}: Image API returned HTTP {response.status_code}, retrying...")
+                time.sleep(5)
                 continue
 
             content_type = (response.headers.get("content-type") or "").lower()
             if content_type and not content_type.startswith("image/"):
-                print(f"Attempt {attempt + 1}: Unexpected content-type '{content_type}'")
-                time.sleep(3)
+                notify(f"Attempt {attempt}: Non-image response '{content_type}', retrying...")
+                time.sleep(5)
                 continue
 
-            # Verify valid image bytes before writing to disk
             with Image.open(io.BytesIO(response.content)) as img:
                 img.load()
-                rgb_img = img.convert("RGB")
-                rgb_img.save(filename, format="PNG")
+                img.convert("RGB").save(filename, format="PNG")
             return filename
         except Exception as e:
-            print(f"Attempt {attempt + 1}: Error generating image: {e}")
-            time.sleep(3)
+            notify(f"Attempt {attempt}: Image generation warning: {e}")
+            time.sleep(4)
 
-    return None
+    notify("External image API unavailable; rendering local storyboard fallback frame.")
+    return _render_fallback_storyboard(prompt, filename)
 
 
 def generate_video(image_path, output_path="output_video.mp4", duration=5, fps=24, zoom_amount=0.15):
@@ -308,7 +387,11 @@ def generate_video(image_path, output_path="output_video.mp4", duration=5, fps=2
 
     with Image.open(image_path) as src:
         img = src.convert("RGB")
-        w, h = img.size
+        # Ensure even dimensions for libx264 yuv420p compatibility
+        w = img.width if img.width % 2 == 0 else img.width - 1
+        h = img.height if img.height % 2 == 0 else img.height - 1
+        if (w, h) != img.size:
+            img = img.resize((w, h), resample_filter)
 
     def make_frame(t):
         progress = min(1.0, max(0.0, t / duration))
@@ -336,7 +419,11 @@ def process_video(video, index, progress_callback=None):
             progress_callback(msg)
 
     report(f"Analyzing video {index}: {video['title']}")
-    result = analyze_video(video["url"])
+    result = analyze_video(
+        video["url"],
+        fallback_title=video.get("title", ""),
+        fallback_description=video.get("description", ""),
+    )
     if not result:
         report(f"Video {index} skipped — Gemini returned no valid analysis.")
         return None
@@ -347,10 +434,14 @@ def process_video(video, index, progress_callback=None):
     json_filename = f"output_{index}.json"
     with open(json_filename, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)
-    report(f"Saved metadata: {json_filename}")
+    report(f"Saved script & metadata: {json_filename}")
 
     image_filename = f"generated_image_{index}.png"
-    image_path = generate_image(result["image_prompt"], filename=image_filename)
+    image_path = generate_image(
+        result["image_prompt"],
+        filename=image_filename,
+        status_callback=progress_callback,
+    )
     if not image_path:
         report(f"Video {index} — image generation failed, skipping video render.")
         return None

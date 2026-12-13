@@ -671,10 +671,23 @@ def _render_archive():
                     )
 
             with inner_c3:
+                script_text = data.get("script")
+                if not script_text:
+                    scene_descs = [
+                        s.get("description", "")
+                        for s in data.get("scenes", [])
+                        if isinstance(s, dict) and s.get("description")
+                    ]
+                    script_text = " ".join(scene_descs[:2]) if scene_descs else "N/A"
+                script_html = html.escape(script_text)
                 img_prompt = html.escape(data.get("image_prompt", "N/A"))
                 vid_prompt = html.escape(data.get("video_prompt", "N/A"))
                 st.markdown(
                     f"""
+                    <div class="nova-well" style="margin-bottom:0.75rem;">
+                        <div class="nova-field-label">Broadcast Script</div>
+                        <div class="nova-prompt-text">{script_html}</div>
+                    </div>
                     <div class="nova-well" style="margin-bottom:0.75rem;">
                         <div class="nova-field-label">Image Prompt</div>
                         <div class="nova-prompt-text">{img_prompt}</div>
